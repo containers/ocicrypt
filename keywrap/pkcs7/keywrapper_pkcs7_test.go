@@ -17,8 +17,13 @@
 package pkcs7
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"math/big"
 	"testing"
+	"time"
 
 	"github.com/containers/ocicrypt/config"
 	"github.com/containers/ocicrypt/utils"
@@ -250,5 +255,88 @@ func TestKeyWrapPkcs7Invalid(t *testing.T) {
 		}
 
 		t.Fatal("Successfully wrap for invalid crypto config")
+	}
+}
+
+func createSelfSignedCertWithValidity(t *testing.T, priv *rsa.PrivateKey, cn string, notBefore, notAfter time.Time) *x509.Certificate {
+	t.Helper()
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: cn},
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate failed: %v", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("ParseCertificate failed: %v", err)
+	}
+	return cert
+}
+
+func TestKeyWrapPkcs7X509ValidityEnforcement(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("GenerateKey failed: %v", err)
+	}
+	privDER := x509.MarshalPKCS1PrivateKey(priv)
+
+	now := time.Now()
+	validCert := createSelfSignedCertWithValidity(t, priv, "valid-cert", now.Add(-time.Hour), now.Add(24*time.Hour))
+	expiredCert := createSelfSignedCertWithValidity(t, priv, "expired-cert", now.Add(-48*time.Hour), now.Add(-24*time.Hour))
+	futureCert := createSelfSignedCertWithValidity(t, priv, "future-cert", now.Add(24*time.Hour), now.Add(48*time.Hour))
+
+	kw := NewKeyWrapper()
+	secret := []byte("layer-dek-payload")
+
+	// 1. WrapKeys must reject expired and not-yet-valid certificates
+	if _, err := kw.WrapKeys(&config.EncryptConfig{
+		Parameters: map[string][][]byte{"x509s": {expiredCert.Raw}},
+	}, secret); err == nil {
+		t.Fatal("expected WrapKeys to reject expired certificate")
+	}
+
+	if _, err := kw.WrapKeys(&config.EncryptConfig{
+		Parameters: map[string][][]byte{"x509s": {futureCert.Raw}},
+	}, secret); err == nil {
+		t.Fatal("expected WrapKeys to reject not-yet-valid certificate")
+	}
+
+	// 2. Wrap with a valid certificate
+	wrapped, err := kw.WrapKeys(&config.EncryptConfig{
+		Parameters: map[string][][]byte{"x509s": {validCert.Raw}},
+	}, secret)
+	if err != nil {
+		t.Fatalf("WrapKeys with valid cert failed: %v", err)
+	}
+
+	// 3. UnwrapKey must reject an expired certificate even when the private key matches
+	if _, err := kw.UnwrapKey(&config.DecryptConfig{
+		Parameters: map[string][][]byte{
+			"privkeys":           {privDER},
+			"privkeys-passwords": {oneEmpty},
+			"x509s":              {expiredCert.Raw},
+		},
+	}, wrapped); err == nil {
+		t.Fatal("expected UnwrapKey to reject expired certificate")
+	}
+
+	// 4. UnwrapKey succeeds when a valid certificate is also provided alongside an expired one
+	unwrapped, err := kw.UnwrapKey(&config.DecryptConfig{
+		Parameters: map[string][][]byte{
+			"privkeys":           {privDER},
+			"privkeys-passwords": {oneEmpty},
+			"x509s":              {expiredCert.Raw, validCert.Raw},
+		},
+	}, wrapped)
+	if err != nil {
+		t.Fatalf("UnwrapKey with expired+valid cert failed: %v", err)
+	}
+	if string(unwrapped) != string(secret) {
+		t.Fatalf("unwrapped mismatch: got %q, want %q", unwrapped, secret)
 	}
 }
