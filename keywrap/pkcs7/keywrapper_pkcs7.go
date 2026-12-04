@@ -21,6 +21,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/containers/ocicrypt/config"
 	"github.com/containers/ocicrypt/keywrap"
@@ -51,9 +52,23 @@ func (kw *pkcs7KeyWrapper) WrapKeys(ec *config.EncryptConfig, optsData []byte) (
 	if len(x509Certs) == 0 {
 		return nil, nil
 	}
+	now := time.Now()
+	for _, cert := range x509Certs {
+		if err := validateX509Validity(cert, now); err != nil {
+			return nil, err
+		}
+	}
 
 	pkcs7.ContentEncryptionAlgorithm = pkcs7.EncryptionAlgorithmAES128GCM
 	return pkcs7.Encrypt(optsData, x509Certs)
+}
+
+func validateX509Validity(cert *x509.Certificate, now time.Time) error {
+	if now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
+		return fmt.Errorf("PKCS7: x509 certificate (subject %q) is outside its validity period [%s, %s]",
+			cert.Subject.CommonName, cert.NotBefore.UTC().Format(time.RFC3339), cert.NotAfter.UTC().Format(time.RFC3339))
+	}
+	return nil
 }
 
 func collectX509s(x509s [][]byte) ([]*x509.Certificate, error) {
@@ -108,18 +123,27 @@ func (kw *pkcs7KeyWrapper) UnwrapKey(dc *config.DecryptConfig, pkcs7Packet []byt
 		return nil, fmt.Errorf("could not parse PKCS7 packet: %w", err)
 	}
 
+	now := time.Now()
+	var validityErr error
 	for idx, privKey := range privKeys {
 		key, err := utils.ParsePrivateKey(privKey, privKeysPasswords[idx], "PKCS7")
 		if err != nil {
 			return nil, err
 		}
 		for _, x509Cert := range x509Certs {
+			if err := validateX509Validity(x509Cert, now); err != nil {
+				validityErr = err
+				continue
+			}
 			optsData, err := p7.Decrypt(x509Cert, crypto.PrivateKey(key))
 			if err != nil {
 				continue
 			}
 			return optsData, nil
 		}
+	}
+	if validityErr != nil {
+		return nil, fmt.Errorf("PKCS7: No suitable private key found for decryption: %w", validityErr)
 	}
 	return nil, errors.New("PKCS7: No suitable private key found for decryption")
 }
